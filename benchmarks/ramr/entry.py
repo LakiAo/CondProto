@@ -1,24 +1,25 @@
-"""Execute the archived RamR joint-model protocol from release inputs."""
+"""Train the RamR models on the fixed regular or position-pair split."""
 from collections import defaultdict
-from copy import deepcopy
 import csv
 from functools import lru_cache
 from hashlib import sha256
 from io import StringIO
 import json
 import math
+import random
 from statistics import mean
 
 import numpy as np
 import torch
-from torch.utils.data import Subset
+from torch.utils.data import DataLoader, Subset
 
+from ..selection import fit_checkpoints
 from .data import MeasurementDataset, sequence_hash
 from .mmoe import MMoEHeads
 from .models import MLPFitness
 from .prototypes import PrototypeMLP
 from .schema import AA_ORDER, LIGANDS, TARGET_COLUMNS
-from .training import _loader, _small_training_sample, model_inputs, predict, set_seed, to_device, train_epoch
+from .training import _loader, _small_training_sample, model_inputs, set_seed, train_epoch
 
 IDS = (0, 1, 2)
 PROCESSED = "data/processed/RamR_EP32_single_double_wt.csv"
@@ -30,11 +31,12 @@ def _model(config):
     hidden = int(config["hidden_dim"])
     dropout = float(config["dropout"])
     arm = config["arm"]
-    if config["encoding"] != "id" or config["training_mode"] != "joint":
-        raise ValueError("The RamR release requires the joint condition-ID protocol")
+    joint = config["training_mode"] == "joint"
+    if config["encoding"] != "id" or config["training_mode"] not in ("joint", "independent"):
+        raise ValueError("The RamR release uses condition IDs")
     if arm == "plain" and not config["slots"]:
-        model = MLPFitness(1152, 1024, hidden, dropout, joint=True, ligand_kind="id")
-    elif arm in ("proto", "adapter"):
+        model = MLPFitness(1152, 1024, hidden, dropout, joint=joint, ligand_kind="id")
+    elif joint and arm in ("proto", "adapter"):
         if config["slots"] != ([6, 8] if arm == "proto" else []):
             raise ValueError("RamR prototypes require six shared and eight condition-specific vectors")
         module = "prototype" if arm == "proto" else arm
@@ -44,7 +46,7 @@ def _model(config):
         model = PrototypeMLP(experiment, 1152, 1024, hidden, dropout)
     else:
         raise ValueError(f"Invalid RamR arm or allocation: {arm!r}")
-    if config["backbone"] == "mmoe":
+    if joint and config["backbone"] == "mmoe":
         model.heads = MMoEHeads(hidden, dropout)
     elif config["backbone"] != "mlp":
         raise ValueError(f"Invalid RamR backbone: {config['backbone']!r}")
@@ -90,6 +92,24 @@ def _fold_rows(source, split, fold):
             "test_double": split["test_double"],
         }.items()
     }
+
+
+def _budget_tables(source, split, fold, budget):
+    tables = _fold_rows(source, split, fold)
+    if budget == 20:
+        return tables
+    pool = {rid for part in split["folds"] for rid in part["validation_double"]}
+    pool.difference_update(split["folds"][fold]["validation_double"])
+    ranked = sorted(pool, key=lambda rid: source[rid]["sequence_id"])
+    random.Random(20042 + fold).shuffle(ranked)
+    selected = ranked[:math.floor(len(ranked) * budget / 100 + 0.5)]
+    if "pairs" not in split:
+        # The regular fits use processed-table order after selecting the rank prefix.
+        included = set(selected)
+        selected = [rid for rid in source if rid in included]
+    singles = [row for row in tables["train"] if row["mutation_count"] == "1"]
+    tables["train"] = singles + [source[rid] for rid in selected]
+    return tables
 
 
 def _additive(test_rows, train_rows, wt_rows):
@@ -199,76 +219,123 @@ class _Inputs:
         return batch
 
 
-def _metrics(truth, prediction, partition, arm):
+def _metrics(truth, prediction, partition, arm, include_mean=False):
     result = []
-    for c, condition in enumerate((*LIGANDS, "delta_s_r")):
-        y = truth[:, c] if c < 3 else truth[:, 0] - truth[:, 1]
-        yhat = prediction[:, c] if c < 3 else prediction[:, 0] - prediction[:, 1]
+    series = list(zip(LIGANDS, truth.T, prediction.T))
+    series.append(("delta_s_r", truth[:, 0] - truth[:, 1], prediction[:, 0] - prediction[:, 1]))
+    if include_mean:
+        series.append(("mean_s_r", truth[:, :2].mean(axis=1), prediction[:, :2].mean(axis=1)))
+    for condition, y, yhat in series:
         pearson = float(np.corrcoef(y, yhat)[0, 1]) if len(y) > 1 and y.std() > 0 and yhat.std() > 0 else None
         result.append(dict(partition=partition, condition=condition, n=len(y),
                            mse=float(np.square(yhat - y).mean()), pearson=pearson, arm=arm))
     return result
 
 
-def _predictions(model, loader, device, experiment, fold, partition, record_ids):
-    rows, _ = predict(model, loader, device, experiment=experiment, fold=fold, partition=partition)
-    by_id = {(row["record_id"], row["ligand"]): row for row in rows if row["branch"] == "specific"}
-    return tuple(np.array([[by_id[(record_id, ligand)][key] for ligand in LIGANDS] for record_id in record_ids])
-                 for key in ("y_true", "y_pred"))
+def _panel(inputs, dataset, device):
+    batches = list(_loader(inputs, dataset, IDS, {"batch_size": 128}))
+    features = {key: torch.cat([batch[key] for batch in batches]).to(device)
+                for key in ("mut_mask", "aa_delta", "prop_delta", "y")}
+    fixed = {key: value.to(device) for key, value in model_inputs(batches[0]).items()
+             if key not in features}
+    return fixed, features
+
+
+def _batch(panel, indices, columns):
+    fixed, features = panel
+    batch = {**fixed, **{key: value[indices] for key, value in features.items()}}
+    batch["ligand_ids"] = batch["ligand_ids"][columns]
+    batch["y"] = batch["y"][:, columns]
+    return batch
+
+
+@torch.inference_mode()
+def _score_panel(model, panel, columns, batch_size):
+    model.eval()
+    labels = panel[1]["y"]
+    predictions, squared = [], 0
+    for indices in torch.arange(len(labels), device=labels.device).split(batch_size):
+        batch = _batch(panel, indices, columns)
+        prediction = model(model_inputs(batch))["specific"]
+        squared = squared + (prediction - batch["y"]).square().sum(dim=0).cpu().double()
+        predictions.append(prediction.cpu())
+    return torch.cat(predictions).double().numpy(), float((squared / len(labels)).mean())
+
+
+def _fit_model(config, panels, columns, device, seed, smoke):
+    set_seed(seed, config["cpu_threads"], config["deterministic"])
+    model = _model(config).to(device)
+    batch_size = config["batch_size"]
+    train = panels["train"]
+    count = len(train[1]["y"])
+    if config["arm"] == "proto":
+        indices = torch.arange(count, device=device)
+        model.refresh_training_anchors(
+            (model_inputs(_batch(train, batch, columns)) for batch in indices.split(batch_size)),
+            initialize=True,
+        )
+    loader = DataLoader(range(count), batch_size=batch_size, shuffle=True,
+                        generator=torch.Generator().manual_seed(seed))
+    optimizer = torch.optim.AdamW(model.parameters(), lr=config["learning_rate"],
+                                  weight_decay=config["weight_decay"])
+
+    def update():
+        train_epoch(model, (_batch(train, indices.to(device), columns) for indices in loader),
+                    optimizer, device, joint=config["training_mode"] == "joint",
+                    alpha_shared=config["alpha_shared"], gradient_clip=config["gradient_clip"])
+
+    def predict(name):
+        return _score_panel(model, panels[name], columns, batch_size)
+
+    dual = config["val_selection"] == "separate_single_double"
+    selectors = ("validation_single", "validation_double") if dual else ("validation_double",)
+    tracks, epoch = fit_checkpoints(model, update, lambda name: predict(name)[1], selectors,
+                                    1 if smoke else config["epochs"], config["patience"])
+    predictions = {}
+    for order in ("single", "double"):
+        track = tracks.get("validation_" + order, tracks["validation_double"])
+        model.load_state_dict(track.weights)
+        predictions["test_" + order] = predict("test_" + order)[0]
+    return predictions, epoch, {name: track.best_epoch for name, track in tracks.items()}
 
 
 def run_fold(config, *, root, cache_dir, device, seed, fold, smoke):
-    if config["double_budget"] != 20 or config["val_selection"] != "specific_double_macro_mse" or config["scaling"] != "raw":
-        raise ValueError("RamR Tables 2–4 use 20% double training and unscaled specific-head double validation")
+    if config["val_selection"] not in ("specific_double_macro_mse", "separate_single_double") or config["scaling"] != "raw":
+        raise ValueError("RamR selection uses unscaled specific-head validation MSE")
     if seed not in config["seeds"] or not 0 <= fold < 5:
         raise ValueError("Seed or fold falls outside the archived experiment")
     _, source = _processed(root / PROCESSED)
     split = _load_split(root, config["split_file"])
-    tables = _fold_rows(source, split, fold)
+    tables = _budget_tables(source, split, fold, config["double_budget"])
     inputs = _Inputs(root, cache_dir)
-    settings = dict(config, seed=seed)
-    set_seed(seed, int(settings["cpu_threads"]), bool(settings["deterministic"]))
     datasets = {name: inputs.dataset(rows) for name, rows in tables.items()}
     if smoke:
-        datasets["train"] = _small_training_sample(datasets["train"], 16)
-        datasets["validation_double"] = Subset(datasets["validation_double"], range(8))
-    loaders = {name: _loader(inputs, dataset, IDS, settings, shuffle=name == "train")
-               for name, dataset in datasets.items()}
-    model = _model(config).to(device)
-    if config["arm"] == "proto":
-        anchor_feed = _loader(inputs, datasets["train"], IDS, settings)
-        model.refresh_training_anchors(
-            (to_device(model_inputs(batch), device) for batch in anchor_feed), initialize=True)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=float(config["learning_rate"]),
-                                  weight_decay=float(config["weight_decay"]))
-    best_mse, wait = math.inf, 0
-    for epoch in range(1, (1 if smoke else int(config["epochs"])) + 1):
-        train_epoch(model, loaders["train"], optimizer, device, joint=True,
-                    alpha_shared=float(config["alpha_shared"]),
-                    gradient_clip=float(config["gradient_clip"]))
-        _, val_mse = predict(model, loaders["validation_double"], device,
-                             experiment=config["experiment"], fold=fold, partition="validation_double")
-        if val_mse < best_mse:
-            best_mse, wait, best_state = val_mse, 0, deepcopy(model.state_dict())
-        else:
-            wait += 1
-        if wait >= config["patience"]:
-            break
-    model.load_state_dict(best_state, strict=True)
-    metrics = []
+        for name, dataset in datasets.items():
+            datasets[name] = (_small_training_sample(dataset, 48) if name == "train" else
+                              Subset(dataset, range(min(16, len(dataset)))))
+            tables[name] = [tables[name][i] for i in datasets[name].indices]
+    panels = {name: _panel(inputs, dataset, device) for name, dataset in datasets.items()}
+    independent = config["training_mode"] == "independent"
+    columns = [(i,) for i in IDS] if independent else [IDS]
+    fits = [_fit_model(config, panels, list(group), device, seed, smoke) for group in columns]
+    selected_epochs = {key: fit[2] for key, fit in zip(LIGANDS if independent else ("all",), fits)}
+    metrics, predictions = [], {}
+    include_mean = config["val_selection"] == "separate_single_double"
     for partition in ("test_single", "test_double"):
-        truth, predictions = _predictions(model, loaders[partition], device, config["experiment"],
-                                          fold, partition, split[partition])
-        metrics.extend(_metrics(truth, predictions, partition, config["arm"]))
+        truth = panels[partition][1]["y"].cpu().double().numpy()
+        predictions[partition] = np.concatenate([fit[0][partition] for fit in fits], axis=1)
+        metrics.extend(_metrics(truth, predictions[partition], partition, config["arm"], include_mean))
     if "additive_covered" in split["folds"][fold]:
         covered, additive_truth, additive_values = _additive(
             tables["test_double"], tables["train"], [source[x] for x in split["wt_reference"]])
-        if covered != split["folds"][fold]["additive_covered"]:
+        if not smoke and covered != split["folds"][fold]["additive_covered"]:
             raise ValueError("The fold-specific additive common subset changed")
-        test_indices = {record_id: i for i, record_id in enumerate(split["test_double"])}
-        common = [test_indices[record_id] for record_id in covered]
-        partition = "test_double_additive_covered"
-        metrics.extend(_metrics(truth[common], predictions[common], partition, config["arm"]))
-        metrics.extend(_metrics(additive_truth, additive_values, partition, "additive"))
-    return dict(parameters=sum(p.numel() for p in model.parameters() if p.requires_grad),
-                metrics=metrics, epochs=epoch)
+        if covered:
+            test_indices = {row["record_id"]: i for i, row in enumerate(tables["test_double"])}
+            common = [test_indices[record_id] for record_id in covered]
+            partition = "test_double_additive_covered"
+            metrics.extend(_metrics(truth[common], predictions["test_double"][common],
+                                    partition, config["arm"], include_mean))
+            metrics.extend(_metrics(additive_truth, additive_values, partition, "additive", include_mean))
+    return dict(parameters=count_parameters(config), metrics=metrics,
+                epochs=max(fit[1] for fit in fits), selected_epochs=selected_epochs)

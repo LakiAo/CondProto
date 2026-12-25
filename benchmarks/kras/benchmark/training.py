@@ -1,11 +1,13 @@
-"""The KRAS training objective and single-mutant validation selection."""
+"""The KRAS training objective and validation selection."""
 
 import math
+import random
 
 import numpy as np
 import torch
 from torch.nn import functional as F
 
+from ...selection import fit_checkpoints
 from ..alignment_v1.aligned import routed_model
 from .model import parameters
 from .protocol import CONDITIONS, SETTINGS, selected_names
@@ -24,13 +26,15 @@ def predict(model, data, panel):
 def partition_indices(data, split, job, smoke):
     fold = split["folds"][job["fold"]]
     singles, doubles = selected_names(fold, job["regime"], job["budget"])
-    validation = fold["val_single"]
+    if job.get("draw_seed") is not None:
+        rng = random.Random(job["draw_seed"] * 100 + job["fold"])
+        doubles = rng.sample(sorted(fold["double_rank"]), len(doubles))
     if smoke:
         singles, doubles = singles[:80], doubles[:80]
-        validation = validation[:40]
     return {
         "train": data.index(singles + doubles),
-        "val_single": data.index(validation),
+        "val_single": data.index(fold["val_single"][:40] if smoke else fold["val_single"]),
+        "val_double": data.index(fold["val_double"][:40] if smoke else fold["val_double"]),
         "test_single": data.index(split["test"]["single"]),
         "test_double": data.index(split["test"]["double"]),
     }
@@ -54,8 +58,7 @@ def condition_scores(truth, prediction, conditions):
     return rows
 
 
-def fit(data, split, job, smoke):
-    parts = partition_indices(data, split, job, smoke)
+def _fit_model(data, parts, job, smoke):
     torch.manual_seed(job["seed"])
     model = routed_model(job).to(data.device)
     model.initialize(data, parts["train"])
@@ -66,11 +69,12 @@ def fit(data, split, job, smoke):
         model.parameters(), lr=SETTINGS["learning_rate"], weight_decay=SETTINGS["weight_decay"],
     )
     columns = list(model.columns)
-    conditions = tuple(CONDITIONS[i] for i in columns)
     targets = data.targets[:, columns]
-    val_single_targets = data.values[parts["val_single"].cpu().numpy()][:, columns]
-    best, best_epoch = float("inf"), 0
-    for epoch in range(1, (1 if smoke else SETTINGS["epochs"]) + 1):
+    dual = job.get("dual", False)
+    selectors = ("val_single", "val_double") if dual else ("val_single",)
+    val_targets = {name: data.values[parts[name].cpu().numpy()][:, columns] for name in selectors}
+
+    def train_epoch():
         model.train()
         permutation = torch.randperm(len(parts["train"]), generator=rng).to(data.device)
         indices = parts["train"][permutation]
@@ -88,24 +92,49 @@ def fit(data, split, job, smoke):
                 model.parameters(), SETTINGS["gradient_clip"], error_if_nonfinite=True,
             )
             optimizer.step()
-        prediction = predict(model, data, parts["val_single"])
-        rows = condition_scores(val_single_targets, prediction, conditions)
-        mse = float(np.mean([row["mse"] for row in rows]))
-        if mse < best:
-            best, best_epoch = mse, epoch
-            best_state = {name: value.detach().cpu().clone() for name, value in model.state_dict().items()}
-        if epoch - best_epoch >= SETTINGS["patience"]:
-            break
+    def validation_mse(name):
+        residual = predict(model, data, parts[name]) - val_targets[name]
+        return float(np.square(residual).mean(axis=0).mean())
 
-    model.load_state_dict(best_state, strict=True)
-    metrics = []
-    for partition in ("test_single", "test_double"):
-        panel = parts[partition]
-        prediction = predict(model, data, panel)
-        truth = data.values[panel.cpu().numpy()][:, columns]
-        metrics.extend(dict(row, partition=partition) for row in condition_scores(truth, prediction, conditions))
+    tracks, epoch = fit_checkpoints(
+        model, train_epoch, validation_mse, selectors,
+        1 if smoke else job.get("epochs", SETTINGS["epochs"]), SETTINGS["patience"],
+    )
+    model.load_state_dict(tracks["val_single"].weights)
     if initial is not None:
         movement = float((model.prototype.vectors.detach() - initial).norm())
         if not math.isfinite(movement) or movement <= 0:
             raise ValueError("KRAS prototype parameters did not receive usable training updates")
-    return {"parameters": parameters(model), "metrics": metrics, "epochs": epoch, "best_epoch": best_epoch}
+    predictions = {"test_single": predict(model, data, parts["test_single"])}
+    if dual:
+        predictions["test_double_from_single"] = predict(model, data, parts["test_double"])
+        model.load_state_dict(tracks["val_double"].weights)
+    predictions["test_double"] = predict(model, data, parts["test_double"])
+    return predictions, parameters(model), epoch, {key: value.best_epoch for key, value in tracks.items()}
+
+
+def fit(data, split, job, smoke):
+    parts = partition_indices(data, split, job, smoke)
+    conditions = CONDITIONS if job["condition"] in ("all", "independent") else (job["condition"],)
+    fits = CONDITIONS if job["condition"] == "independent" else (job["condition"],)
+    models = [_fit_model(data, parts, dict(job, condition=condition), smoke) for condition in fits]
+    selected_epochs = {condition: result[3] for condition, result in zip(fits, models)}
+    columns = [CONDITIONS.index(condition) for condition in conditions]
+    metrics = []
+    for partition in models[0][0]:
+        prediction = np.concatenate([result[0][partition] for result in models], axis=1)
+        panel = parts["test_double" if partition == "test_double_from_single" else partition]
+        truth = data.values[panel.cpu().numpy()][:, columns]
+        scores = condition_scores(truth, prediction, conditions)
+        if job.get("dual") and len(columns) == len(CONDITIONS):
+            true_mean, pred_mean = truth.mean(axis=1, keepdims=True), prediction.mean(axis=1, keepdims=True)
+            scores += condition_scores(true_mean, pred_mean, ("partner_mean",))
+            scores += condition_scores(
+                (truth - true_mean).reshape(-1, 1),
+                (prediction - pred_mean).reshape(-1, 1),
+                ("partner_centered",),
+            )
+        metrics.extend(dict(row, partition=partition) for row in scores)
+    return {"parameters": models[0][1], "metrics": metrics,
+            "epochs": max(result[2] for result in models),
+            "best_epoch": models[0][3]["val_single"], "selected_epochs": selected_epochs}

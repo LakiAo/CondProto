@@ -1,17 +1,17 @@
-experiment: table4_ramr_mlp_id_d128_proto
+experiment: ramr_unseen_30pct_plain
 dataset: ramr
 backbone: mlp
 training_mode: joint
-arm: proto
+arm: plain
 encoding: id
 hidden_dim: 128
-slots: [6,8]
+slots: []
 split_file: data/splits/ramr_unseen_pairs.json
-double_budget: 20
-seeds: [42,2026,3407]
+double_budget: 30
+seeds: [42, 2026, 3407]
 scaling: raw
-val_selection: specific_double_macro_mse
-expected_parameters: 430499
+val_selection: separate_single_double
+expected_parameters: 401028
 dropout: 0.2
 epochs: 150
 batch_size: 32
@@ -22,4 +22,4 @@ gradient_clip: 5
 alpha_shared: 0.5
 cpu_threads: 4
 deterministic: true
-diversity_weight: 0.001
+diversity_weight: 0

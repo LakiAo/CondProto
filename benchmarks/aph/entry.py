@@ -115,8 +115,14 @@ def _model(config):
     raise ValueError("Unrecognized APH arm or slot counts")
 
 
+def _condition_configs(config):
+    if config["training_mode"] == "independent" and "condition" not in config:
+        return [dict(config, condition=name) for name in CONDITIONS]
+    return [config]
+
+
 def count_parameters(config):
-    return sum(p.numel() for p in _model(config).parameters() if p.requires_grad)
+    return sum(p.numel() for p in _model(_condition_configs(config)[0]).parameters() if p.requires_grad)
 
 
 class Inputs:
@@ -164,6 +170,16 @@ def run_fold(config, *, root, cache_dir, device, seed, fold, smoke):
     if (embedding.shape != (len(wt), EMBEDDING_WIDTH) or embedding.dtype != np.float32
             or not np.isfinite(embedding).all()):
         raise ValueError("APH requires finite float32 embeddings of the archived WT sequence")
-    conditions = _conditions(config)
-    inputs = Inputs(root, wt, rows, conditions, embedding, device, config["encoding"])
-    return fit(config, lambda: _model(config), inputs, groups, conditions, seed, smoke)
+    results = []
+    for fit_config in _condition_configs(config):
+        conditions = _conditions(fit_config)
+        inputs = Inputs(root, wt, rows, conditions, embedding, device, config["encoding"])
+        results.append(fit(fit_config, lambda: _model(fit_config), inputs, groups, conditions, seed, smoke))
+    if len(results) == 1:
+        return results[0]
+    return {
+        "parameters": results[0]["parameters"],
+        "metrics": [result["metrics"][0] for result in results],
+        "epochs": max(result["epochs"] for result in results),
+        "best_epoch_by_condition": {name: result["best_epoch"] for name, result in zip(CONDITIONS, results)},
+    }

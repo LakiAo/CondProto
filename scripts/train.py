@@ -24,6 +24,12 @@ def load_config(path):
         config = yaml.safe_load(stream)
     if config["dataset"] not in DATASETS:
         raise ValueError(f"Unknown benchmark {config['dataset']}")
+    if not isinstance(config["double_budget"], int) or not 0 <= config["double_budget"] <= 100:
+        raise ValueError("double_budget must be an integer percentage between 0 and 100")
+    if "epochs" in config and (not isinstance(config["epochs"], int) or config["epochs"] < 1):
+        raise ValueError("epochs must be a positive integer")
+    if "draw_seed" in config and (config["dataset"] != "kras" or config["double_budget"] != 1):
+        raise ValueError("draw_seed selects a matched 1% KRAS training draw")
     return config
 
 

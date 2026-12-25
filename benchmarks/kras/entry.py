@@ -11,7 +11,7 @@ import torch
 from .alignment_v1.aligned import routed_model
 from .alignment_v1.features import fasta_records, partner_features
 from .benchmark.model import Inputs, parameters
-from .benchmark.protocol import CONDITIONS, load_inputs, selected_names, sha256, validate_splits
+from .benchmark.protocol import CONDITIONS, SETTINGS, load_inputs, selected_names, sha256, validate_splits
 from .benchmark.training import fit
 
 
@@ -49,24 +49,37 @@ def _partner_matrix(root):
 
 
 def _job(config, seed, fold):
+    independent = config["training_mode"] == "independent"
     return {
         "width": config["hidden_dim"],
         "arm": {"plain": "plain", "proto": "s06_p08", "adapter": "adapter"}[config["arm"]],
-        "condition": "all",
+        "condition": "independent" if independent else "all",
         "regime": "mixed",
         "budget": config["double_budget"],
         "seed": seed,
         "fold": fold,
+        "dual": config["val_selection"] == "separate_single_double",
+        "draw_seed": config.get("draw_seed"),
+        "epochs": config.get("epochs", SETTINGS["epochs"]),
     }
 
 
 def count_parameters(config):
     """Count parameters of the exact backbone and bank allocation."""
-    return parameters(routed_model(_job(config, seed=0, fold=0)))
+    job = _job(config, seed=0, fold=0)
+    if job["condition"] == "independent":
+        job["condition"] = CONDITIONS[0]
+    return parameters(routed_model(job))
 
 
 def run_fold(config, *, root: Path, cache_dir: Path, device: str, seed: int, fold: int, smoke: bool):
     """Train one fit and score the frozen single- and double-mutant test panels."""
+    if config["val_selection"] not in ("val_single_macro_mse", "separate_single_double"):
+        raise ValueError("Unknown KRAS validation selection")
+    if config["training_mode"] not in ("joint", "independent"):
+        raise ValueError("Unknown KRAS training mode")
+    torch.use_deterministic_algorithms(False)
+    torch.set_num_threads(4)
     split = _load_split(root / config["split_file"])
     embedding = np.load(cache_dir / "kras.npy", allow_pickle=False)
     data = Inputs(root, split, embedding, torch.device(device))

@@ -1,17 +1,17 @@
-experiment: table3_ramr_mlp_id_d128_plain
+experiment: ramr_mmoe_30pct_proto
 dataset: ramr
-backbone: mlp
+backbone: mmoe
 training_mode: joint
-arm: plain
+arm: proto
 encoding: id
 hidden_dim: 128
-slots: []
+slots: [6,8]
 split_file: data/splits/ramr_regular.json
-double_budget: 20
-seeds: [42,2026,3407,6767,9178]
+double_budget: 30
+seeds: [2026, 3407, 6767, 9178]
 scaling: raw
-val_selection: specific_double_macro_mse
-expected_parameters: 401028
+val_selection: separate_single_double
+expected_parameters: 498095
 dropout: 0.2
 epochs: 150
 batch_size: 32
@@ -22,4 +22,4 @@ gradient_clip: 5
 alpha_shared: 0.5
 cpu_threads: 4
 deterministic: true
-diversity_weight: 0
+diversity_weight: 0.001

@@ -1,17 +1,17 @@
-experiment: table3_ramr_mmoe_id_d128_adapter
+experiment: ramr_unseen_30pct_adapter
 dataset: ramr
-backbone: mmoe
+backbone: mlp
 training_mode: joint
 arm: adapter
 encoding: id
 hidden_dim: 128
 slots: []
-split_file: data/splits/ramr_regular.json
-double_budget: 20
-seeds: [42,2026,3407,6767,9178]
+split_file: data/splits/ramr_unseen_pairs.json
+double_budget: 30
+seeds: [42, 2026, 3407]
 scaling: raw
-val_selection: specific_double_macro_mse
-expected_parameters: 497456
+val_selection: separate_single_double
+expected_parameters: 429860
 dropout: 0.2
 epochs: 150
 batch_size: 32

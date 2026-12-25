@@ -1,4 +1,4 @@
-experiment: table2_kras_id_d128_proto
+experiment: kras_30pct_proto
 dataset: kras
 backbone: mlp
 training_mode: joint
@@ -9,7 +9,7 @@ slots:
 - 6
 - 8
 split_file: data/splits/kras_block1.json
-double_budget: 20
+double_budget: 30
 seeds:
 - 42
 - 2026
@@ -17,5 +17,5 @@ seeds:
 - 6767
 - 9178
 scaling: native
-val_selection: val_single_macro_mse
+val_selection: separate_single_double
 expected_parameters: 459710

@@ -1,17 +1,17 @@
-experiment: table4_ramr_mlp_id_d128_adapter
+experiment: ramr_unseen_30pct_independent
 dataset: ramr
 backbone: mlp
-training_mode: joint
-arm: adapter
+training_mode: independent
+arm: plain
 encoding: id
 hidden_dim: 128
 slots: []
 split_file: data/splits/ramr_unseen_pairs.json
-double_budget: 20
-seeds: [42,2026,3407]
+double_budget: 30
+seeds: [42, 2026, 3407]
 scaling: raw
-val_selection: specific_double_macro_mse
-expected_parameters: 429860
+val_selection: separate_single_double
+expected_parameters: 376065
 dropout: 0.2
 epochs: 150
 batch_size: 32

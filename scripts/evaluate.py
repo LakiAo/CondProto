@@ -8,6 +8,9 @@ from pathlib import Path
 from statistics import mean, stdev
 
 
+RESPONSE_METRICS = {"delta_s_r", "mean_s_r", "partner_mean", "partner_centered"}
+
+
 def summarize(records, allow_partial=False):
     config = records[0]["config"]
     seen = set()
@@ -33,7 +36,7 @@ def summarize(records, allow_partial=False):
             if score["n"] < 1 or not math.isfinite(mse) or mse < 0 or (r is not None and not math.isfinite(r)):
                 raise ValueError(f"Invalid fold score {metric}")
             seen_metrics.add(metric)
-            by_seed[seed, *metric].append(score)
+            by_seed[(seed, *metric)].append(score)
         if metric_panel is None:
             metric_panel = seen_metrics
         elif seen_metrics != metric_panel:
@@ -48,7 +51,7 @@ def summarize(records, allow_partial=False):
         if not allow_partial and len(scores) != 5:
             raise ValueError(f"Incomplete five-fold metric for {(seed, partition, arm, condition)}")
         key = seed, partition, arm
-        group = "delta_s_r" if condition.lower() == "delta_s_r" else "conditions"
+        group = condition.lower() if condition.lower() in RESPONSE_METRICS else "macro"
         seed_summary.setdefault((*key, group), []).extend(scores)
 
     per_seed = []
@@ -59,7 +62,7 @@ def summarize(records, allow_partial=False):
             "seed": seed,
             "partition": partition,
             "arm": arm,
-            "metric": "delta_s_r" if group == "delta_s_r" else "macro",
+            "metric": group,
             "rmse": math.sqrt(mean(score["mse"] for score in scores)),
             "pearson": mean(r) if r else None,
         }
