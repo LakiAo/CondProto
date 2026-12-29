@@ -1,12 +1,12 @@
-# CondSiteProto: Condition-Aware Site Prototypes for Multi-Condition Prediction of Protein Variant Effects
+# CondProto: Condition-Aware Site Prototypes for Multi-Condition Prediction of Protein Variant Effects
 
 **Authors** — Zongrui Cheng, Haoxin Wu, and Dengming Ming
 
-Reproduction code, fixed splits, and experiment configurations for the CondSiteProto benchmarks. The processed datasets are included in `data/`.
+Reproduction code, fixed splits, and experiment configurations for the CondProto benchmarks. The processed datasets are included in `data/`.
 
 ## Setup
 
-Create the environment with `conda env create -f environment.yml` and activate it with `conda activate condsiteproto`. CPU training is supported. For GPU training, use a PyTorch 2.8.0 build compatible with your CUDA driver.
+Create the environment with `conda env create -f environment.yml` and activate it with `conda activate condproto`. CPU training is supported. For GPU training, use a PyTorch 2.8.0 build compatible with your CUDA driver.
 
 The data preparation script caches frozen wild-type residue embeddings for subsequent runs. Download the weights used by `esm==3.2.3` from the [ESM-C 600M v0 checkpoint page](https://huggingface.co/biohub/esmc-600m-2024-12/blob/main/data/weights/esmc_600m_2024_12_v0.pth).
 

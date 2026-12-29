@@ -1,4 +1,4 @@
-name: condsiteproto
+name: condproto
 channels:
   - conda-forge
 dependencies:
