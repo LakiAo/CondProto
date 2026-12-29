@@ -1,4 +1,4 @@
-# Condition-Aware Site Prototypes for Joint Prediction of Protein Variant Effects
+# CondSiteProto: Condition-Aware Site Prototypes for Multi-Condition Prediction of Protein Variant Effects
 
 **Authors** — Zongrui Cheng, Haoxin Wu, and Dengming Ming
 
